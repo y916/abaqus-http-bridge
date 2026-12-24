@@ -77,8 +77,10 @@ try:
     # imports abaqusGui). Reused here purely for load_config().
     import abaqus_http_bridge as _bridge
     CONFIG = _bridge.load_config()
+    _BRIDGE_VERSION = getattr(_bridge, "__version__", "0.0.0")
 except Exception:                                    # noqa: BLE001
     CONFIG = {"enabled": False, "timeout": 120}
+    _BRIDGE_VERSION = "unavailable"
 
 STATE_DIR = str(CONFIG.get("state_dir") or "").strip() or os.path.join(
     os.path.expanduser("~"), ".abaqus-http-bridge")
@@ -89,6 +91,22 @@ AUTOSTART = bool(CONFIG.get("enabled", False))
 # --------------------------------------------------------------------------
 # Kernel preparation (runs once, at plugin load)
 # --------------------------------------------------------------------------
+
+#: Pump call commands (single-line: sendcmd hands the string to the kernel as
+#: Python code). The control functions are still published into ``__main__``
+#: (that is what the menu's moduleName resolves against), but the pump calls
+#: the MODULE first: if something clears ``__main__`` or re-runs a startup
+#: script, the module attribute survives, whereas the old
+#: ``__main__.mcp_serve_slice`` string quietly raised AttributeError on every
+#: tick and the bridge stopped serving for the rest of the CAE session. The
+#: ``or _m`` fallback keeps a session where the module is not importable
+#: working the 1.3.5 way.
+_SERVE_CALL = ('import sys as _s, __main__ as _m; '
+               '_b = _s.modules.get("abaqus_http_bridge"); '
+               '(_b or _m).mcp_serve_slice(%d)')
+_START_CALL = ('import sys as _s; _s.path.insert(0, r"{dir}"); '
+               'import abaqus_http_bridge as _b; _b.mcp_start()')
+
 
 def _prepare_kernel():
     """Put this directory on the kernel's sys.path and publish the bridge control
@@ -154,13 +172,16 @@ class BridgePump(FXObject):
     """
 
     ID_TIMER = 1001
-    ACTIVE_MS = 100          # while the bridge is listening
-    IDLE_MS = 500            # while it is not: just a local file read
-    ERROR_MS = 2000          # while backing off after a failing kernel call
+    # Tunables come from bridge_config.json / environment (1.4.0), with the
+    # 1.3.5 values as the fallback:
+    #   pump_interval_ms_active / _idle / _error, max_requests_per_tick
+    ACTIVE_MS = int(CONFIG.get("pump_interval_ms_active") or 100)   # while the bridge is listening
+    IDLE_MS = int(CONFIG.get("pump_interval_ms_idle") or 500)       # while it is not: just a local file read
+    ERROR_MS = int(CONFIG.get("pump_interval_ms_error") or 2000)    # while backing off after a failing kernel call
     COOLDOWN_S = 5.0         # stop serving this long after a failure, then retry
     OK_STREAK_TO_CLEAR = 3   # consecutive clean ticks that reset `errors`
     WARMUP_TICKS = 12        # ~6 s at IDLE_MS: let CAE finish coming up first
-    MAX_REQUESTS_PER_TICK = 1
+    MAX_REQUESTS_PER_TICK = max(1, int(CONFIG.get("max_requests_per_tick") or 1))
     AUTOSTART_ATTEMPTS = 3   # the kernel may still be initialising: retry a bit
 
     def __init__(self):
@@ -175,6 +196,7 @@ class BridgePump(FXObject):
         self._warm = False
         self._autostart_done = False
         self._autostart_attempts = 0
+        self._repair_attempts = 0
         FXMAPFUNC(self, SEL_TIMEOUT, self.ID_TIMER, BridgePump.onTimeout)
 
     def start(self):
@@ -208,6 +230,24 @@ class BridgePump(FXObject):
         self.last_error = "%s: %s" % (type(exc).__name__, str(exc)[:200])
         self._cooldown_until = time.time() + self.COOLDOWN_S
 
+    def _repair(self):
+        """Re-publish the control functions into the kernel after a failure.
+
+        The pump calls the module directly, so a broken ``__main__`` no longer
+        stops it; this only matters when the kernel session itself was
+        replaced or a startup script wiped the module. Bounded attempts so a
+        dead kernel is not hammered.
+        """
+        if self._repair_attempts >= 3:
+            return False
+        self._repair_attempts += 1
+        try:
+            _prepare_kernel()
+            return True
+        except Exception as exc:                      # noqa: BLE001
+            self.last_error = "repair: %s: %s" % (type(exc).__name__, exc)
+            return False
+
     @property
     def running(self):
         return _bridge_is_listening(self._load_time)
@@ -228,7 +268,7 @@ class BridgePump(FXObject):
         if not self._autostart_done:
             if AUTOSTART and not self.running:
                 try:
-                    sendCommand('__main__.mcp_start()')
+                    sendCommand(_START_CALL.format(dir=BRIDGE_DIR))
                     self._autostart_done = True
                 except Exception as exc:                  # noqa: BLE001
                     # Give the kernel a few chances before giving up, instead of
@@ -244,11 +284,13 @@ class BridgePump(FXObject):
             try:
                 # Blocks only for the duration of an actual request; returns in
                 # microseconds when the queue is empty (zero-timeout select).
-                sendCommand('__main__.mcp_serve_slice(%d)' % self.MAX_REQUESTS_PER_TICK)
+                sendCommand(_SERVE_CALL % self.MAX_REQUESTS_PER_TICK)
                 self.slices += 1
                 self._note_ok()
+                self._repair_attempts = 0
             except Exception as exc:                      # noqa: BLE001
                 self._note_error(exc)
+                self._repair()
         self._arm()
         return 1
 
@@ -281,6 +323,8 @@ def _record_load(bootstrap_ok, error=None):
         "pump_interval_ms_active": BridgePump.ACTIVE_MS,
         "pump_interval_ms_idle": BridgePump.IDLE_MS,
         "pump_interval_ms_error": BridgePump.ERROR_MS,
+        "max_requests_per_tick": BridgePump.MAX_REQUESTS_PER_TICK,
+        "pump_call": "module (abaqus_http_bridge.mcp_serve_slice)",
         "menu_namespace": _META["moduleName"],
         "buttons": ["Start", "Restart", "Stop", "Status", "Endpoint"],
     }
@@ -323,7 +367,7 @@ _META = dict(
     moduleName="__main__",      # namespace the command string resolves against
     icon=None,
     applicableModules=ALL,
-    version="1.3.5",
+    version=_BRIDGE_VERSION,
     author="Thompson Labs",
     helpUrl="",
 )

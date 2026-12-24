@@ -14,9 +14,10 @@ Design notes
   GUI-only plugin can never auto-start a bridge.
 
 * **HTTP, not raw sockets.** stdlib ``http.server`` only (Abaqus 2024 ships
-  Python 3.10 and its site-packages are curated -- no third-party deps here).
-  Requests are JSON; responses are JSON. This survives proxies/inspection and
-  keeps a per-request envelope instead of a hand-rolled framing protocol.
+  Python 3.10, Abaqus 2027 ships Python 3.14; both are verified -- no
+  third-party deps here). Requests are JSON; responses are JSON. This survives
+  proxies/inspection and keeps a per-request envelope instead of a hand-rolled
+  framing protocol.
 
 * **Serialized execution.** CAE kernel state (``mdb``/``session``) is not
   thread-safe. Every ``/execute`` takes a module-level lock, so concurrent
@@ -26,30 +27,36 @@ Design notes
   across requests, so multi-step workflows can keep Python locals between
   calls (the file-IPC design in Cai-aa/abaqus-mcp cannot do this).
 
-* **Loopback + token.** Binds ``127.0.0.1`` only. An optional shared token
-  (``ABAQUS_HTTP_TOKEN``) is required in the ``X-Bridge-Token`` header.
+* **Loopback + token + guard.** Binds ``127.0.0.1`` only. The token is ON by
+  default (a random one is generated per start when none is configured) and is
+  required in the ``X-Bridge-Token`` header. Independently, a loopback
+  Host/Origin/Content-Type guard rejects browser cross-site requests.
 
 Wire contract. Every response is JSON; the ``/execute`` payload is nested under
 ``result`` (the flat shape belonged to the old socket bridge)::
 
     GET  /health   -> {"ok": true, "version": "...", "transport": "http",
-                       "port": 49321, "pid": 27420, "thread": "MainThread",
-                       "touches_abaqus": false}
-                      Liveness probe. Touches no Abaqus object, so it answers
-                      even while a kernel call is running. Together with
+                       "port": 49321, "touches_abaqus": false}
+                      Liveness probe. Touches no Abaqus object. Together with
                       /ready it is the ONE route that does not need the token.
+                      It answers BETWEEN request slices: while a kernel command
+                      is running, the next slice -- and therefore this probe --
+                      waits for that command to finish.
 
-    GET  /status   -> {"python": ..., "executable": ..., "platform": ...,
-                       "pid": ..., "cpu_count": ..., "cwd": ...,
-                       "abaqus_version": ..., "models": [...],
-                       "viewports": [...], "jobs": [...],
+    GET  /status   -> {"python": ..., "python_version": ..., "executable": ...,
+                       "platform": ..., "pid": ..., "cpu_count": ..., "cwd": ...,
+                       "abaqus_version": ..., "abaqus_major_version": ...,
+                       "abaqus_minor_version": ..., "abaqus_update_version": ...,
+                       "mdb_version": ..., "odb_version": ...,
+                       "models": [...], "viewports": [...], "jobs": [...],
                        "bridge": {"version", "transport", "host", "port",
                                   "running", "processed", "uptime_seconds",
-                                  "requires_token", "mode", "log"}}
+                                  "requires_token", "unauthenticated", "mode",
+                                  "log"}}
                       (/ping is an alias.) Requires the token.
 
-    POST /execute  {"code": "...", "timeout": 60}
-      -> {"ok": true, "id": <echoed from the request>, "result": {
+    POST /execute  {"code": "...", "timeout": 60, "id": <optional echo>}
+      -> {"ok": true, "id": <echoed>, "seq": <server sequence>, "result": {
               "ok": true, "return_value": ..., "has_result": true,
               "stdout": "...", "stderr": "...",
               "error_type": "None", "core_error": "None"}}
@@ -59,10 +66,30 @@ Wire contract. Every response is JSON; the ``/execute`` payload is nested under
               "error_type": "builtins.KeyError", "core_error": "'NoSuchModel'",
               "recovery": {...}, "code_excerpt": "...",
               "traceback_tail": "..."}
+      -> result not JSON-serializable: HTTP 200, result.ok true,
+         "return_value": null, "serialization_error": "..." and
+         "return_value_repr": "<truncated repr>"
       -> bad body: HTTP 400 {"ok": false, "error": "..."}
+
+    GET  /last     -> {"ok": true, "result": {"seq", "id", "finished_at",
+                                              "elapsed_s", "result"}}
+                      The most recent /execute result; kept after a client
+                      timed out. Requires the token.
+
+    GET  /result?seq=<n>  (or ?id=<request id>)
+                    -> the same envelope for one cached result.
 
     POST /stop     -> {"ok": true, "result": {"success": true,
                                              "message": "stop requested"}}
+
+Security. The listener is loopback-only and the token is ON by default: when
+neither the config file nor ``ABAQUS_HTTP_TOKEN`` supplies one, a random token
+is generated per start, published in the state file and required in the
+``X-Bridge-Token`` header (``/health`` and ``/ready`` stay open). Set
+``"auto_token": false`` or ``ABAQUS_HTTP_TOKEN=""`` to turn the token off.
+Independently, ``"guard": true`` (the default) rejects non-loopback ``Host`` /
+``Origin`` / ``Referer`` headers and non-JSON ``Content-Type`` on POST, which
+closes the browser cross-site (DNS-rebinding / CSRF) path.
 
 ``has_result`` reports whether the executed code set the ``result`` variable.
 The namespace is persistent, so ``result`` is cleared before every execution --
@@ -74,24 +101,29 @@ Public API (callable from the CAE console or a GUI menu)::
     start_bridge() / mcp_start()   start the HTTP listener
     stop_bridge()  / mcp_stop()    stop it
     bridge_status()/ mcp_status()  status dict
+    last_result() / get_result()   cached /execute results (GET /last, /result)
 """
 
 from __future__ import absolute_import, print_function
 
 import ast
+import collections
+import hmac
 import io
 import json
 import os
 import platform
 import re
+import secrets
 import select
 import socket
 import sys
 import threading
 import time
 import traceback as _traceback
+import textwrap
 
-__version__ = "1.3.5"
+__version__ = "1.4.0"
 
 #: Filename stamped on every snippet we compile. ``_excerpt``/``_offending_line``
 #: match on it, so it lives in exactly one place.
@@ -123,7 +155,10 @@ DEFAULT_CONFIG = {
         "Abaqus HTTP Bridge configuration.",
         "Restart Abaqus/CAE after editing.",
         "enabled: true opens the port automatically at CAE startup (GUI plugin and bootstrap).",
-        "token:   when non-empty, every request except /health and /ready must send X-Bridge-Token.",
+        "token:   when non-empty (default: a random token is generated per start), every request except /health and /ready must send X-Bridge-Token.",
+        "auto_token: false or token \"\" disables the token entirely.",
+        "guard:   true rejects non-loopback Host/Origin/Referer and non-JSON POST bodies.",
+        "pump_interval_ms_active/idle/error and max_requests_per_tick tune the GUI pump.",
         "Environment variables override this file.",
     ],
     "enabled": False,
@@ -131,11 +166,18 @@ DEFAULT_CONFIG = {
     "port": 49321,
     "port_candidates": [8791, 18152, 33001, 34001, 49321, 51234, 56789, 52345, 60001, 65000],
     "token": "",
+    "auto_token": True,
+    "guard": True,
     "allow_port_fallback": True,
     "timeout": 120,
     "max_body_bytes": 8388608,
     "log_requests": True,
     "state_dir": "",
+    "pump_interval_ms_active": 100,
+    "pump_interval_ms_idle": 500,
+    "pump_interval_ms_error": 2000,
+    "max_requests_per_tick": 1,
+    "result_cache_size": 8,
 }
 
 #: Keys a config file may set (anything else is ignored, and "_*" is reserved
@@ -213,6 +255,23 @@ def load_config():
         cfg["enabled"] = env["ABAQUS_HTTP_AUTOSTART"].strip() not in ("0", "false", "False")
     if env.get("ABAQUS_HTTP_LOG_REQUESTS", "") != "":
         cfg["log_requests"] = env["ABAQUS_HTTP_LOG_REQUESTS"].strip() not in ("0", "false", "False")
+    # Pump tuning (read by the GUI plugin; env wins over the file, as usual).
+    for env_key, cfg_key, cast in (
+            ("ABAQUS_HTTP_PUMP_ACTIVE_MS", "pump_interval_ms_active", int),
+            ("ABAQUS_HTTP_PUMP_IDLE_MS", "pump_interval_ms_idle", int),
+            ("ABAQUS_HTTP_PUMP_ERROR_MS", "pump_interval_ms_error", int),
+            ("ABAQUS_HTTP_MAX_REQUESTS_PER_TICK", "max_requests_per_tick", int)):
+        raw = env.get(env_key, "").strip()
+        if raw:
+            try:
+                cfg[cfg_key] = cast(raw)
+            except ValueError:
+                pass
+    for env_key, cfg_key in (("ABAQUS_HTTP_AUTO_TOKEN", "auto_token"),
+                             ("ABAQUS_HTTP_GUARD", "guard")):
+        raw = env.get(env_key, "").strip()
+        if raw != "":
+            cfg[cfg_key] = raw not in ("0", "false", "False")
     return cfg
 
 
@@ -230,10 +289,20 @@ for _p in [DEFAULT_PORT] + [int(x) for x in (CONFIG.get("port_candidates") or []
         PORT_CANDIDATES.append(_p)
 
 ALLOW_PORT_FALLBACK = bool(CONFIG.get("allow_port_fallback", True))
-TOKEN = str(CONFIG.get("token") or "").strip()
+#: Configured token (may be empty). The effective token is resolved by
+#: :func:`resolve_token` at start_bridge(): an explicitly configured one wins,
+#: otherwise a random one is generated per start when ``auto_token`` is on.
+CONFIGURED_TOKEN = str(CONFIG.get("token") or "").strip()
+TOKEN = CONFIGURED_TOKEN
+AUTO_TOKEN = bool(CONFIG.get("auto_token", True))
+GUARD = bool(CONFIG.get("guard", True))
 DEFAULT_TIMEOUT = float(CONFIG.get("timeout") or 120)
 MAX_BODY_BYTES = int(CONFIG.get("max_body_bytes") or 8 * 1024 * 1024)
 LOG_REQUESTS = bool(CONFIG.get("log_requests", True))
+RESULT_CACHE_SIZE = max(1, int(CONFIG.get("result_cache_size") or 8))
+
+#: Loopback names accepted in a ``Host`` header while ``guard`` is on.
+LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1", "[::1]"))
 
 #: Where the chosen host/port/token are published so an external client can
 #: discover the bridge without guessing (the port may have fallen back).
@@ -255,11 +324,101 @@ _EXEC_LOCK = threading.RLock()          # serializes kernel access
 _KERNEL_NAMESPACE = {"__name__": "__abaqus_http_exec__"}
 _LAST_ERROR = None
 _MODE = "not-started"
+#: Sequence number of the most recent /execute, and a small ring of recent
+#: results keyed by sequence number, so a client that timed out can still fetch
+#: what its call produced (GET /last, GET /result?seq=N).
+_EXEC_SEQ = 0
+_RESULTS = collections.OrderedDict()
+_RESULTS_LOCK = threading.Lock()
 #: PID of the process owning an *adopted* bridge, i.e. one that was already
 #: serving when this session asked to start. Nothing is served here in that
 #: case, but /status and the GUI menu must say so instead of looking like a
 #: start that silently did nothing.
 _ADOPTED_PID = None
+
+
+def _remember_result(seq, request_id, envelope, elapsed):
+    """Keep the most recent results; oldest is dropped beyond the cap."""
+    with _RESULTS_LOCK:
+        _RESULTS[seq] = {
+            "seq": seq,
+            "id": request_id,
+            "finished_at": time.time(),
+            "elapsed_s": round(elapsed, 3),
+            "result": envelope,
+        }
+        while len(_RESULTS) > RESULT_CACHE_SIZE:
+            _RESULTS.popitem(last=False)
+
+
+def last_result():
+    """The most recent /execute envelope, or None."""
+    with _RESULTS_LOCK:
+        if not _RESULTS:
+            return None
+        return dict(list(_RESULTS.values())[-1])
+
+
+def get_result(seq=None, request_id=None):
+    """Look one cached /execute result up by sequence number or request id."""
+    with _RESULTS_LOCK:
+        if seq is not None:
+            entry = _RESULTS.get(seq)
+            return dict(entry) if entry is not None else None
+        if request_id is not None:
+            for entry in reversed(list(_RESULTS.values())):
+                if entry.get("id") == request_id:
+                    return dict(entry)
+        return None
+
+
+def resolve_token(configured=None, auto=None):
+    """Decide the effective token.
+
+    An explicitly configured token always wins. Otherwise, when ``auto_token``
+    is on (the default), a random token is generated so an unconfigured bridge
+    is not world-writable from a browser; ``AUTO_TOKEN=False`` or a configured
+    empty string via ``ABAQUS_HTTP_TOKEN=""`` disables the token entirely.
+    """
+    configured = CONFIGURED_TOKEN if configured is None else str(configured).strip()
+    auto = AUTO_TOKEN if auto is None else bool(auto)
+    if configured:
+        return configured
+    if auto:
+        return secrets.token_urlsafe(24)
+    return ""
+
+
+def _host_allowed(host_header):
+    """True when the Host header names loopback (guard)."""
+    if not host_header:
+        # HTTP/1.0 clients may omit Host; they are not browser cross-site.
+        return True
+    name = host_header.strip()
+    if name.startswith("["):            # [::1]:49321
+        name = name[1:].split("]", 1)[0]
+    elif ":" in name:
+        name = name.rsplit(":", 1)[0]
+    return name.lower() in LOOPBACK_HOSTS or name == "::1"
+
+
+def _origin_allowed(origin):
+    """True when an Origin/Referer header names loopback (guard).
+
+    A browser sends Origin on cross-site POSTs, including the "simple"
+    text/plain ones that skip CORS preflight -- so this is what closes CSRF.
+    """
+    if not origin:
+        return True
+    value = origin.strip().lower()
+    if value in ("null",):
+        return False
+    try:
+        from urllib.parse import urlparse
+        host = urlparse(value).hostname or ""
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def _ensure_state_dir():
@@ -318,6 +477,9 @@ def _publish_state(running):
         "host": HOST,
         "port": _BOUND_PORT,
         "token": TOKEN,
+        "requires_token": bool(TOKEN),
+        "auto_token": AUTO_TOKEN,
+        "guard": GUARD,
         "running": bool(running),
         "mode": _MODE,
         "pid": os.getpid(),
@@ -344,6 +506,40 @@ def _publish_state(running):
 # Kernel operations
 # --------------------------------------------------------------------------
 
+def _abaqus_version_info():
+    """Release facts, resolved across Abaqus versions.
+
+    Abaqus 2024 has no ``session.version`` either; the reliable release facts
+    are on the ``abaqus`` module: ``abaqus.version`` (``"2027"``) plus
+    ``majorVersion/minorVersion/updateVersion`` (6/27/1 for 2027.1) and
+    ``mdb.version`` (2716 = mdb schema 27.16). ``session.version`` is kept as a
+    last-resort fallback for older builds that had it.
+    """
+    info = {}
+    try:
+        import abaqus as _abq
+    except Exception:
+        return info
+    version = getattr(_abq, "version", None)
+    if not version:
+        try:
+            from abaqus import session as _s
+            version = getattr(_s, "version", None)
+        except Exception:
+            version = None
+    if version:
+        info["abaqus_version"] = str(version)
+    for key, attr in (("abaqus_major_version", "majorVersion"),
+                      ("abaqus_minor_version", "minorVersion"),
+                      ("abaqus_update_version", "updateVersion"),
+                      ("mdb_version", "mdbVersion"),
+                      ("odb_version", "odbVersion")):
+        value = getattr(_abq, attr, None)
+        if value is not None:
+            info[key] = value
+    return info
+
+
 def _kernel_ping():
     """Session facts for ``GET /status``.
 
@@ -356,6 +552,7 @@ def _kernel_ping():
     """
     info = {
         "python": sys.version,
+        "python_version": "%d.%d.%d" % sys.version_info[:3],
         "executable": sys.executable,
         "platform": platform.platform(),
         "pid": os.getpid(),
@@ -364,7 +561,11 @@ def _kernel_ping():
     }
     try:
         from abaqus import mdb, session
-        info["abaqus_version"] = str(getattr(session, "version", None))
+        info.update(_abaqus_version_info())
+        try:
+            info.setdefault("mdb_version", getattr(mdb, "version", None))
+        except Exception:
+            pass
         info["models"] = list(mdb.models.keys())
         try:
             info["viewports"] = list(session.viewports.keys())
@@ -419,7 +620,7 @@ def _kernel_execute(code, timeout=None):
             with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
                 codeobj, returned = _run_user_code(code, namespace)
 
-            return {
+            envelope = {
                 "ok": True,
                 "return_value": returned,
                 "has_result": "result" in namespace,
@@ -428,6 +629,12 @@ def _kernel_execute(code, timeout=None):
                 "error_type": "None",
                 "core_error": "None",
             }
+            # Serialize HERE, while the failure still names the right cause:
+            # a tuple-keyed dict or a self-referencing list used to surface as
+            # an HTTP 500 traceback from the response writer, which read like
+            # the request had crashed the bridge. The code DID run; only the
+            # return value is not JSON-representable.
+            return _json_safe_result(envelope)
         except KeyboardInterrupt:
             # Never swallow Ctrl+C: it is the documented way to interrupt a long
             # kernel command and must keep propagating into Abaqus.
@@ -453,6 +660,31 @@ def _kernel_execute(code, timeout=None):
             }
 
 
+def _json_safe_result(envelope):
+    """Make ``envelope`` JSON-serializable, flagging a bad return value.
+
+    The bridge's wire contract is JSON, so a return value that JSON cannot
+    express (tuple dict keys, circular references, arbitrary objects without a
+    useful ``str``) must not turn a successful execution into a 500. The
+    execution is reported as ``ok: true`` with ``return_value: null`` and an
+    explicit ``serialization_error`` plus a truncated repr, so the caller can
+    see that the code ran and what it produced in Python terms.
+    """
+    try:
+        json.dumps(envelope, default=str)
+        return envelope
+    except Exception as exc:  # noqa: BLE001
+        safe = dict(envelope)
+        value = safe.get("return_value")
+        safe["return_value"] = None
+        safe["serialization_error"] = "%s: %s" % (type(exc).__name__, exc)
+        try:
+            safe["return_value_repr"] = repr(value)[:2000]
+        except Exception:
+            safe["return_value_repr"] = "<unrepresentable>"
+        return safe
+
+
 def _run_user_code(code, namespace):
     """Compile and run ``code``; returns ``(code_object, return_value)``.
 
@@ -460,7 +692,13 @@ def _run_user_code(code, namespace):
     else runs as a statement list and ``result`` is read back from the
     namespace. Both paths compile with the SAME filename so that diagnostics
     can recognise the frame this call just created.
+
+    A snippet pasted with a common leading indent (e.g. lifted straight out of
+    an ``if`` block, or from a chat message) is dedented first instead of
+    failing with ``IndentationError``; line numbers are unchanged because the
+    first line is kept where it is.
     """
+    code = textwrap.dedent(code)
     try:
         parsed = ast.parse(code, mode="exec")
         simple = len(parsed.body) == 1 and isinstance(parsed.body[0], ast.Expr)
@@ -596,7 +834,18 @@ def _make_handler():
 
         # -- helpers -----------------------------------------------------
         def _send_json(self, status, payload):
-            body = json.dumps(payload, default=str).encode("utf-8")
+            try:
+                body = json.dumps(payload, default=str).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001
+                # Last line of defence: never let an unserializable payload
+                # become an empty/500 response. The execution routes already
+                # serialize their results first (_json_safe_result).
+                body = json.dumps({
+                    "ok": False,
+                    "error": "response could not be serialized as JSON: %s: %s"
+                             % (type(exc).__name__, exc),
+                }).encode("utf-8")
+                status = 500
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -615,9 +864,47 @@ def _make_handler():
         def _authorized(self):
             if not TOKEN:
                 return True
-            return self.headers.get("X-Bridge-Token", "") == TOKEN
+            presented = self.headers.get("X-Bridge-Token", "")
+            return hmac.compare_digest(presented.encode("utf-8"), TOKEN.encode("utf-8"))
+
+        def _guard(self):
+            """Loopback/Host/Origin check. Returns (ok, reason).
+
+            Closes the browser cross-site path: a page on any origin can send
+            a "simple" POST (Content-Type text/plain, no CORS preflight) to
+            127.0.0.1, and a DNS-rebinding page can send the right Host-less
+            request. Both are visible here: the Host header names the page's
+            own domain after rebinding, and Origin/Referer name the page.
+            Only active while ``guard`` is on and the bridge itself is bound
+            to loopback (binding to 0.0.0.0 is an explicit choice to be
+            reachable from elsewhere, so the loopback guard does not apply).
+            """
+            if not GUARD or HOST not in LOOPBACK_HOSTS:
+                return True, ""
+            if not _host_allowed(self.headers.get("Host")):
+                return False, "Host header must name loopback"
+            if not _origin_allowed(self.headers.get("Origin")):
+                return False, "cross-origin request rejected"
+            if not _origin_allowed(self.headers.get("Referer")):
+                return False, "cross-origin referer rejected"
+            return True, ""
+
+        def _reject_guard(self, reason):
+            self._send_json(403, {"ok": False, "error": "forbidden: " + reason})
+
+        def _is_json_content_type(self):
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            return ctype == "application/json"
 
         def _read_json(self):
+            """Read the JSON object body; raise ValueError for a client mistake."""
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                # http.server does not decode chunked bodies, so a chunked
+                # request would otherwise read as an empty body and fail with
+                # the misleading "body must be {code: ...}".
+                raise ValueError(
+                    "Transfer-Encoding is not supported: send a single "
+                    "Content-Length body (application/json)")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except Exception:
@@ -626,21 +913,40 @@ def _make_handler():
                 return {}
             if length > MAX_BODY_BYTES:
                 raise ValueError("request body exceeds %d bytes" % MAX_BODY_BYTES)
+            if not self._is_json_content_type():
+                raise ValueError(
+                    "Content-Type must be application/json "
+                    "(text/plain and form posts are rejected)")
             raw = self.rfile.read(length)
             try:
-                return json.loads(raw.decode("utf-8"))
+                data = json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 raise ValueError("invalid JSON body: %s" % exc)
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "JSON body must be an object, got %s" % type(data).__name__)
+            return data
 
         def log_message(self, fmt, *args):
             if not LOG_REQUESTS:
                 return
             _log("%s %s" % (self.address_string(), fmt % args))
 
+        def _query(self):
+            try:
+                from urllib.parse import parse_qs, urlparse
+                return parse_qs(urlparse(self.path).query)
+            except Exception:
+                return {}
+
         # -- routes ------------------------------------------------------
         def do_GET(self):
             global _PROCESSED
             path = self.path.split("?")[0].rstrip("/") or "/"
+            ok, reason = self._guard()
+            if not ok:
+                self._reject_guard(reason)
+                return
 
             # Liveness probe that touches NO Abaqus object. Kept separate from
             # /status on purpose: if /health answers but /status hangs, the
@@ -648,23 +954,27 @@ def _make_handler():
             #
             # /health and /ready are also the only routes that skip the token
             # check. That is deliberate -- a health check should not need a
-            # credential -- and it is stated in the README.
+            # credential -- and it is stated in the README. They reveal only
+            # the version/port unless the caller is authorized.
             if path in ("/health", "/ready"):
-                self._send_json(200, {
+                payload = {
                     "ok": True,
                     "version": __version__,
                     "transport": "http",
                     "port": _BOUND_PORT,
-                    "pid": os.getpid(),
-                    "thread": threading.current_thread().name,
                     "touches_abaqus": False,
-                })
+                }
+                if self._authorized():
+                    payload["pid"] = os.getpid()
+                    payload["thread"] = threading.current_thread().name
+                self._send_json(200, payload)
+                return
+
+            if not self._authorized():
+                self._send_json(401, {"ok": False, "error": "bad or missing X-Bridge-Token"})
                 return
 
             if path in ("/status", "/ping"):
-                if not self._authorized():
-                    self._send_json(401, {"ok": False, "error": "bad or missing X-Bridge-Token"})
-                    return
                 result = _kernel_ping()
                 result["bridge"] = {
                     "version": __version__,
@@ -675,17 +985,58 @@ def _make_handler():
                     "processed": _PROCESSED,
                     "uptime_seconds": int(time.time() - _START_TIME) if _START_TIME else 0,
                     "requires_token": bool(TOKEN),
+                    "unauthenticated": not bool(TOKEN),
                     "mode": _MODE,
                     "log": LOG_FILE,
                 }
                 _PROCESSED += 1
                 self._send_json(200, result)
                 return
+            if path == "/last":
+                entry = last_result()
+                if entry is None:
+                    self._send_json(404, {"ok": False,
+                                          "error": "no /execute result recorded yet"})
+                    return
+                _PROCESSED += 1
+                self._send_json(200, {"ok": True, "result": entry})
+                return
+            if path == "/result":
+                query = self._query()
+                seq_raw = (query.get("seq") or [None])[0]
+                rid = (query.get("id") or [None])[0]
+                if seq_raw is None and rid is None:
+                    self._send_json(400, {"ok": False,
+                                          "error": "pass ?seq=<n> or ?id=<request id>"})
+                    return
+                entry = None
+                if seq_raw is not None:
+                    try:
+                        entry = get_result(seq=int(seq_raw))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False,
+                                              "error": "?seq must be an integer"})
+                        return
+                else:
+                    entry = get_result(request_id=rid)
+                if entry is None:
+                    self._send_json(404, {"ok": False,
+                                          "error": "result not in cache (only the last "
+                                                   "%d are kept)" % RESULT_CACHE_SIZE})
+                    return
+                _PROCESSED += 1
+                self._send_json(200, {"ok": True, "result": entry})
+                return
             self._send_json(404, {"ok": False, "error": "no route %s" % path})
 
         def do_POST(self):
             global _PROCESSED
+            global _EXEC_SEQ
             path = self.path.split("?")[0].rstrip("/") or "/"
+            ok, reason = self._guard()
+            if not ok:
+                self._reject_guard(reason)
+                return
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "bad or missing X-Bridge-Token"})
                 return
@@ -719,9 +1070,22 @@ def _make_handler():
                                 "error": "\"timeout\" must be a number of seconds",
                             })
                             return
+                    started = time.time()
                     result = _kernel_execute(code, timeout)
+                    elapsed = time.time() - started
                     _PROCESSED += 1
-                    self._send_json(200, {"ok": True, "id": params.get("id"), "result": result})
+                    _EXEC_SEQ += 1
+                    seq = _EXEC_SEQ
+                    # Remembered BEFORE the response is written: a client that
+                    # times out waiting can still fetch the outcome via /last
+                    # or /result?seq=N (or ?id=<its id>).
+                    _remember_result(seq, params.get("id"), result, elapsed)
+                    self._send_json(200, {
+                        "ok": True,
+                        "id": params.get("id"),
+                        "seq": seq,
+                        "result": result,
+                    })
                     return
                 if path == "/stop":
                     _PROCESSED += 1
@@ -744,6 +1108,15 @@ def _make_handler():
                 })
                 return
             self._send_json(404, {"ok": False, "error": "no route %s" % path})
+
+        def do_OPTIONS(self):
+            # No CORS: an OPTIONS preflight must fail cleanly as JSON instead
+            # of the stdlib's HTML 501 page.
+            self._send_json(405, {
+                "ok": False,
+                "error": "OPTIONS is not supported: this bridge serves loopback "
+                         "JSON clients only (no CORS)",
+            })
 
     return BridgeHandler
 
@@ -771,7 +1144,17 @@ def _state_says_running():
         return False
 
 
-def _existing_bridge_here(host, port, timeout=1.5):
+def _read_state():
+    """The published state dict, or {}."""
+    try:
+        with io.open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _existing_bridge_here(host, port, timeout=1.5, token=None):
     """Return the /status payload if a bridge already serves ``host:port``.
 
     Makes ``start_bridge`` idempotent across processes: a second CAE session
@@ -781,11 +1164,16 @@ def _existing_bridge_here(host, port, timeout=1.5):
     """
     import urllib.request
     url = "http://%s:%d/status" % (host, port)
+    # The running bridge publishes its (possibly random) token in the state
+    # file; use THAT for the probe -- this process may just have generated a
+    # fresh random token of its own, which the other bridge would reject.
+    probe_token = token if token is not None else (_read_state().get("token") or TOKEN or "")
     try:
         req = urllib.request.Request(url, method="GET")
-        if TOKEN:
-            req.add_header("X-Bridge-Token", TOKEN)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if probe_token:
+            req.add_header("X-Bridge-Token", probe_token)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         bridge = payload.get("bridge") or {}
         if bridge.get("transport") == "http":
@@ -809,8 +1197,11 @@ def start_bridge(port=None, host=None, token=None, block=True, allow_fallback=Tr
     kernel menu callback IS the kernel main thread -- works in both GUI and
     noGUI modes.
 
-    ``session.processUpdates()`` is called between request slices so the GUI
-    keeps repainting and stays responsive for the whole session.
+    Between request slices ``_process_updates()`` is called if the session
+    exposes ``processUpdates()``. Abaqus 2024 and 2027 do not (verified:
+    ``hasattr(session, 'processUpdates')`` is False on both), so today this is
+    a no-op; the GUI stays responsive because a FOX timer pumps one slice at a
+    time and returns between slices.
 
     Idempotent: if ``host:port`` already answers ``/status``, that bridge is
     adopted instead of silently sliding to another port.
@@ -827,15 +1218,18 @@ def start_bridge(port=None, host=None, token=None, block=True, allow_fallback=Tr
 
     if host:
         HOST = host
-    if token is not None:
-        TOKEN = token
+    # Token: an explicit argument, then the configured value, then (if
+    # auto_token is on and neither exists) a random token generated for this
+    # start. Published in bridge.json so the bundled client can read it.
+    TOKEN = resolve_token(CONFIGURED_TOKEN, AUTO_TOKEN) if token is None else str(token).strip()
 
     primary = int(port) if port else DEFAULT_PORT
 
     # Only probe over HTTP when our own state file claims a bridge is up. A
     # blind probe costs a full connect timeout when nothing is listening, which
     # made Start Bridge take ~1.6 s before doing anything.
-    existing = _existing_bridge_here(HOST, primary) if _state_says_running() else None
+    existing = (_existing_bridge_here(HOST, primary, token=_read_state().get("token") or "")
+                if _state_says_running() else None)
     if existing is not None:
         # Nothing is served from this process. Record *why*, so /status and the
         # GUI menu report "adopted by pid N" instead of looking like a start
@@ -886,7 +1280,7 @@ def start_bridge(port=None, host=None, token=None, block=True, allow_fallback=Tr
     _publish_state(True)
     message = "abaqus http bridge listening on http://%s:%s" % (HOST, _BOUND_PORT)
     _announce(message)
-    _log("state file: %s" % STATE_FILE)
+    _log("state file: %s (token %s)" % (STATE_FILE, "required" if TOKEN else "DISABLED"))
 
     if not block:
         return message
@@ -900,10 +1294,10 @@ def _pump_loop():
     """Serve requests in time slices, yielding to the GUI between them.
 
     Each slice serves at most one request. Between slices ``processUpdates()``
-    lets the Qt event loop run, so an interactive CAE session stays usable while
-    the kernel is dedicated to the bridge.
+    is called when the session has it (Abaqus 2024/2027 do not); the turn
+    itself returns to Abaqus between slices, which is what keeps the CAE
+    window usable while the kernel is dedicated to the bridge.
     """
-    global _STOP_REQUESTED
     server = _SERVER
     while server is not None and not _STOP_REQUESTED:
         try:
@@ -935,9 +1329,12 @@ def _pump_loop():
 def _process_updates(session_obj):
     """Let the GUI repaint; a no-op in noGUI sessions that lack the call.
 
-    There is deliberately no sleep in the fallback: ``handle_request`` already
-    blocks for the server timeout when the queue is empty, so a delay here would
-    only postpone the next slice.
+    ``session.processUpdates`` does not exist on Abaqus 2024 or 2027 (checked
+    with ``hasattr`` on 2027: False; absent from the 2027 Scripting
+    Reference), so this is a no-op in practice -- kept as an optional hook
+    for builds that have it. There is deliberately no sleep in the fallback:
+    ``handle_request`` already blocks for the server timeout when the queue
+    is empty, so a delay here would only postpone the next slice.
     """
     fn = getattr(session_obj, "processUpdates", None)
     if fn is None:
@@ -994,6 +1391,8 @@ def bridge_status():
         "processed": _PROCESSED,
         "uptime_seconds": int(time.time() - _START_TIME) if _START_TIME else 0,
         "requires_token": bool(TOKEN),
+        "unauthenticated": not bool(TOKEN),
+        "guard": GUARD,
         "state_file": STATE_FILE,
         "log": LOG_FILE,
         "last_error": _LAST_ERROR,
@@ -1132,7 +1531,11 @@ def mcp_status():
         print("Adopted:   served by pid %s in another session" % st["adopted_pid"])
     print("Processed: %s" % st["processed"])
     print("Uptime:    %ss" % st["uptime_seconds"])
-    print("Token:     %s" % ("required" if st["requires_token"] else "not required"))
+    if st["requires_token"]:
+        print("Token:     required (published in the state file; send X-Bridge-Token)")
+    else:
+        print("Token:     DISABLED (unauthenticated=true; any local process can /execute)")
+    print("Guard:     %s" % ("on (loopback Host/Origin + JSON only)" if st.get("guard") else "off"))
     print("State:     %s" % st["state_file"])
     print("Log:       %s" % st["log"])
     if st["last_error"]:

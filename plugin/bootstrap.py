@@ -186,6 +186,11 @@ def main():
     st = bridge.bridge_status()
     print("Endpoint:   %s" % st["endpoint"])
     print("State file: %s" % st["state_file"])
+    if st.get("requires_token"):
+        print("Token:      REQUIRED -- read it from the state file (\"token\") or set")
+        print("            ABAQUS_HTTP_TOKEN; bridge.json holds the generated one")
+    else:
+        print("Token:      DISABLED (auto_token=false or token set to \"\")")
     print("Menu:       Plug-ins > Abaqus HTTP Bridge")
     print("=" * 60)
     print("")

@@ -3,7 +3,10 @@
     "Abaqus HTTP Bridge configuration.",
     "Restart Abaqus/CAE after editing.",
     "enabled: true opens the port automatically at CAE startup (GUI plugin and bootstrap).",
-    "token:   when non-empty, every request except /health and /ready must send X-Bridge-Token.",
+    "token:   when non-empty (default: a random token is generated per start), every request except /health and /ready must send X-Bridge-Token.",
+    "auto_token: false or token \"\" disables the token entirely.",
+    "guard:   true rejects non-loopback Host/Origin/Referer and non-JSON POST bodies.",
+    "pump_interval_ms_active/idle/error and max_requests_per_tick tune the GUI pump.",
     "Environment variables override this file."
   ],
   "enabled": false,
@@ -22,9 +25,16 @@
     65000
   ],
   "token": "",
+  "auto_token": true,
+  "guard": true,
   "allow_port_fallback": true,
   "timeout": 120,
   "max_body_bytes": 8388608,
   "log_requests": true,
-  "state_dir": ""
+  "state_dir": "",
+  "pump_interval_ms_active": 100,
+  "pump_interval_ms_idle": 500,
+  "pump_interval_ms_error": 2000,
+  "max_requests_per_tick": 1,
+  "result_cache_size": 8
 }
